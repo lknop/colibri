@@ -30,7 +30,7 @@ endif
 
 all: glm
 
-glm: glm.c st.h json.h tok.h tok_unicode.h compat.h
+glm: glm.c st.h json.h tok.h tok_unicode.h compat.h http.h
 	$(CC) $(CFLAGS) glm.c -o glm $(LDFLAGS)
 
 olmoe: olmoe.c st.h json.h

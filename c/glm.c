@@ -25,6 +25,7 @@
 #include <sys/resource.h>
 #include "st.h"
 #include "tok.h"
+#include "http.h"
 #ifdef __AVX2__
 #include <immintrin.h>
 static inline float hsum256(__m256 v){            /* somma orizzontale di 8 float */
@@ -1274,6 +1275,8 @@ static int pick_tok(const float *lo, int V, int ban){
 /* stop-set attivo (popolato da run_text/run_serve dal config; vuoto in validazione,
  * dove si genera un numero fisso di token da confrontare con l'oracolo) */
 static int g_stop[9], g_nstop=0;
+/* modo http: il client e' sparito a meta' stream -> inutile continuare a generare */
+static volatile int g_gen_dead=0;
 static inline int is_stop(int t){ for(int i=0;i<g_nstop;i++) if(t==g_stop[i]) return 1; return 0; }
 static void stops_arm(const Cfg *c, int tok_eos){
     g_nstop=0;
@@ -1295,7 +1298,7 @@ static int spec_decode(Model *m, int *all, int kv, int n_new, int eos, float *lo
     Cfg *c=&m->c; int V=c->vocab; int emitted=0, done=0;
     int draft[64]; if(g_draft>63) g_draft=63;
     int carry_ban=-1;                    /* token rifiutato dalla verifica: escluso dal resample */
-    while(emitted<n_new && !done){
+    while(emitted<n_new && !done && !g_gen_dead){
         int next=pick_tok(logit,V,carry_ban); carry_ban=-1; free(logit); logit=NULL;
         if((eos>=0 && next==eos) || is_stop(next)) break;
         emit(next,ud); all[kv]=next; emitted++; m->n_emit++;
@@ -1533,6 +1536,189 @@ static void run_serve(Model *m, const char *snap){
     usage_save(m);
 }
 
+/* ---- modo HTTP: API OpenAI-compatibile su 127.0.0.1 (SERVE_HTTP=<porta>) ----
+ * Server bloccante, UNA richiesta alla volta: il motore decodifica una sola
+ * sequenza, la serializzazione e' l'architettura, non un limite.
+ * KV PERSISTENTE con PREFIX-REUSE: i client OpenAI rimandano l'intera storia a
+ * ogni richiesta e nel caso comune e' append-only; se il render della conversazione
+ * ESTENDE il testo gia' in KV si fa il prefill del solo delta (come la chat),
+ * altrimenti reset e re-prefill completo. Il confronto e' sul TESTO (ctx specchia
+ * hist): i token GENERATI ri-tokenizzati potrebbero spezzarsi diversamente, il
+ * testo no. Endpoints: POST /v1/chat/completions (stream e non), GET /v1/models. */
+
+typedef struct {
+    Tok *T; Model *m;
+    int fd, stream, dead;            /* dead: write fallita -> stop, il client e' andato */
+    hbuf *ctx;                       /* specchio testuale della KV (persiste tra richieste) */
+    hbuf text;                       /* testo generato in QUESTA risposta */
+    hbuf chunk;                      /* buffer riusato per il JSON dei chunk SSE */
+    char id[48]; long created; const char *model;
+    char pend[8]; int npend;         /* coda UTF-8 incompleta tra un token e l'altro */
+    double t0; int count;
+} EmitHttp;
+
+static void emit_http(int t, void *ud){
+    EmitHttp *e=(EmitHttp*)ud; char dec[64];
+    int dn=tok_decode(e->T,&t,1,dec,63); dec[dn]=0;
+    hb_put(e->ctx,dec,dn); hb_put(&e->text,dec,dn);   /* SEMPRE: il specchio segue hist */
+    if(++e->count%32==0) fprintf(stderr,"[http] t=%d  %.2f tok/s  RSS %.2f GB\n",
+        e->count, e->count/(now_s()-e->t0), rss_gb());
+    if(!e->stream || e->dead) return;
+    char buf[80]; memcpy(buf,e->pend,e->npend); memcpy(buf+e->npend,dec,dn);
+    size_t bn=(size_t)e->npend+dn, ok=u8_complete(buf,bn);
+    e->npend=(int)(bn-ok); memcpy(e->pend,buf+ok,bn-ok);
+    if(!ok) return;
+    oai_chunk(&e->chunk,e->id,e->created,e->model,NULL,buf,ok,NULL);
+    if(http_sse_json(e->fd,e->chunk.s)<0){ e->dead=1; g_gen_dead=1; }
+}
+
+/* messages[] -> testo prompt col template GLM-5.2 (identico a run_serve/coli run:
+ * niente \n dopo i ruoli, blocco think esplicito). Gli assistant della STORIA sono
+ * sempre nothink (il reasoning non torna indietro dal client); tk_final governa
+ * solo la generazione nuova. Ritorna 0, oppure -1 con *err valorizzato. */
+static int oai_render(jval *msgs, const char *tk_final, hbuf *out, const char **err){
+    hb_str(out,"[gMASK]<sop>");
+    for(int i=0;i<msgs->len;i++){
+        jval *role=json_get(msgs->kids[i],"role"), *cont=json_get(msgs->kids[i],"content");
+        if(!role||role->t!=J_STR){ *err="ogni message vuole un role"; return -1; }
+        hbuf c={0};                  /* content: stringa o array di parti {type:"text",text} */
+        if(cont&&cont->t==J_STR) hb_str(&c,cont->str);
+        else if(cont&&cont->t==J_ARR){
+            for(int j=0;j<cont->len;j++){ jval *tx=json_get(cont->kids[j],"text");
+                if(tx&&tx->t==J_STR) hb_str(&c,tx->str); }
+        } else if(cont&&cont->t!=J_NULL){ hb_free(&c); *err="content non testuale"; return -1; }
+        const char *r=role->str;
+        if     (!strcmp(r,"system"))   hb_str(out,"<|system|>");
+        else if(!strcmp(r,"user"))     hb_str(out,"<|user|>");
+        else if(!strcmp(r,"assistant")) hb_str(out,"<|assistant|><think></think>");
+        else { hb_free(&c); *err="role non supportato (solo system/user/assistant)"; return -1; }
+        if(c.n) hb_put(out,c.s,c.n);
+        hb_free(&c);
+    }
+    hb_str(out,"<|assistant|>"); hb_str(out,tk_final);
+    return 0;
+}
+
+static void run_http(Model *m, const char *snap, int port){
+    char tkp[2048]; snprintf(tkp,sizeof(tkp),"%s/tokenizer.json",snap);
+    Tok T; tok_load(&T,tkp);
+    int eos=tok_id_of(&T,"<|endoftext|>");
+    stops_arm(&m->c, eos);
+    if(g_temp<0) g_temp=0.7f;            /* stesso auto della chat (coda int4 = rumore) */
+    float temp_def=g_temp, nuc_def=g_nuc;
+    int ngen_def=getenv("NGEN")?atoi(getenv("NGEN")):256;
+    int maxctx=getenv("CTX")?atoi(getenv("CTX")):4096;
+    const char *tk_final = getenv("THINK")&&atoi(getenv("THINK")) ? "<think>" : "<think></think>";
+    kv_alloc(m,maxctx);
+    int len=0;                                    /* token in KV (persiste tra richieste) */
+    int *hist=malloc(maxctx*sizeof(int));         /* storia token, allineata alla KV */
+    hbuf ctx={0};                                 /* testo esatto di hist[0..len) */
+    const char *mn=strrchr(snap,'/'); mn=(mn&&mn[1])?mn+1:snap;   /* nome modello per l'API */
+    int srv=http_listen(port);
+    if(srv<0){ fprintf(stderr,"[http] bind su 127.0.0.1:%d fallito: %s\n",port,strerror(errno)); exit(1); }
+    printf("[http] API OpenAI-compat: http://127.0.0.1:%d/v1  (modello \"%s\", ctx %d)\n",port,mn,maxctx);
+    fprintf(stderr,"[http] in ascolto su http://127.0.0.1:%d/v1/chat/completions\n",port);
+    long reqno=0;
+    for(;;){
+        int fd=accept(srv,NULL,NULL); if(fd<0) continue;
+        hreq rq; int rc=http_read_req(fd,&rq);
+        if(rc){ if(rc>0) oai_error(fd,rc,"invalid_request_error",
+                    rc==411?"Transfer-Encoding non supportato: manda Content-Length":"richiesta malformata");
+                close(fd); continue; }
+        if(!strcmp(rq.method,"OPTIONS")){ http_send(fd,204,"text/plain","",0); goto next; }
+        if(!strcmp(rq.method,"GET")&&!strcmp(rq.path,"/v1/models")){
+            hbuf b={0}; hb_str(&b,"{\"object\":\"list\",\"data\":[{\"id\":"); hb_jstr(&b,mn,strlen(mn));
+            hb_fmt(&b,",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"colibri\"}]}",(long)time(NULL));
+            http_send_json(fd,200,b.s); hb_free(&b); goto next;
+        }
+        if(strcmp(rq.method,"POST")||strcmp(rq.path,"/v1/chat/completions")){
+            oai_error(fd,404,"invalid_request_error","qui ci sono solo POST /v1/chat/completions e GET /v1/models");
+            goto next;
+        }
+        {
+        jval *req=rq.body?json_parse(rq.body,NULL):NULL;
+        jval *msgs=req?json_get(req,"messages"):NULL, *v;
+        if(!msgs||msgs->t!=J_ARR||msgs->len<1){
+            oai_error(fd,400,"invalid_request_error","serve un body JSON con \"messages\" non vuoto");
+            json_free(req); goto next; }
+        /* sampling per QUESTA richiesta (i default tornano a fine richiesta) */
+        g_temp=((v=json_get(req,"temperature"))&&v->t==J_NUM)?(float)v->num:temp_def;
+        g_nuc =((v=json_get(req,"top_p"))&&v->t==J_NUM)?(float)v->num:nuc_def;
+        int want_n=ngen_def;
+        if(((v=json_get(req,"max_tokens"))&&v->t==J_NUM)||((v=json_get(req,"max_completion_tokens"))&&v->t==J_NUM))
+            want_n=(int)v->num;
+        if(want_n<1) want_n=1;
+        int stream=((v=json_get(req,"stream"))&&v->t==J_BOOL&&v->boolean);
+        int inc_usage=0;
+        if((v=json_get(req,"stream_options"))&&v->t==J_OBJ){
+            jval *u=json_get(v,"include_usage"); inc_usage=(u&&u->t==J_BOOL&&u->boolean); }
+
+        hbuf want={0}; const char *rerr=NULL;
+        if(oai_render(msgs,tk_final,&want,&rerr)<0){
+            oai_error(fd,400,"invalid_request_error",rerr);
+            hb_free(&want); json_free(req); goto next; }
+
+        /* PREFIX-REUSE: prefill del solo delta se il render estende la KV, altrimenti reset */
+        const char *suf=want.s; size_t sn=want.n;
+        if(len>0 && ctx.n>0 && want.n>=ctx.n && !memcmp(want.s,ctx.s,ctx.n)){ suf=want.s+ctx.n; sn=want.n-ctx.n; }
+        else { len=0; hb_reset(&ctx); if(m->has_mtp) m->kv_start[m->c.n_layers]=-1; }
+        int k=0;
+        if(sn) k=tok_encode(&T,suf,(int)sn,hist+len,maxctx-len);
+        if(k<1 && len==0){
+            oai_error(fd,400,"invalid_request_error","conversazione vuota dopo la tokenizzazione");
+            hb_free(&want); json_free(req); goto next; }
+        if(len+k+g_draft+8>maxctx || (sn&&k>=maxctx-len)){
+            char em[128]; snprintf(em,sizeof em,"context_length_exceeded: la conversazione supera CTX=%d token",maxctx);
+            oai_error(fd,400,"invalid_request_error",em);
+            len=0; hb_reset(&ctx); if(m->has_mtp) m->kv_start[m->c.n_layers]=-1;  /* hist parziale: KV non piu' affidabile */
+            hb_free(&want); json_free(req); goto next; }
+        int cur=want_n; if(len+k+cur+g_draft+2>maxctx) cur=maxctx-len-k-g_draft-2;
+
+        reqno++;
+        EmitHttp eh={&T,m,fd,stream,0,&ctx,{0},{0},"",time(NULL),mn,"",0,now_s(),0};
+        snprintf(eh.id,sizeof eh.id,"chatcmpl-%ld-%ld",(long)eh.created,reqno);
+        g_gen_dead=0;
+        fprintf(stderr,"[http] #%ld %s: %d msg, kv=%d, +%d nuovi, max %d tok%s\n",
+                reqno,rq.path,msgs->len,len,k,cur,stream?", stream":"");
+        if(stream){                       /* header + ruolo SUBITO: il prefill puo' durare minuti */
+            if(http_sse_start(fd)<0) eh.dead=1;
+            else { oai_chunk(&eh.chunk,eh.id,eh.created,mn,"assistant","",0,NULL);
+                   if(http_sse_json(fd,eh.chunk.s)<0) eh.dead=1; }
+            g_gen_dead=eh.dead;
+        }
+        uint64_t h0=m->hits, ms0=m->miss; double tt0=now_s();
+        float *logit;
+        if(k>0){ logit=step(m,hist+len,k,len); len+=k; hb_put(&ctx,suf,sn); }
+        else logit=step(m,hist+len-1,1,len-1);   /* conversazione identica: ri-forward dell'ultimo token per i logits */
+        int plen=len;
+        int prod=0;
+        if(cur>0 && !eh.dead) prod=spec_decode(m,hist,len,cur,eos,logit,emit_http,&eh,&len);
+        else free(logit);
+        const char *finish = prod>=cur ? "length" : "stop";
+        if(stream && !eh.dead){           /* la coda UTF-8 monca si butta: mezzo carattere */
+            oai_chunk(&eh.chunk,eh.id,eh.created,mn,NULL,NULL,0,finish);
+            if(http_sse_json(fd,eh.chunk.s)==0){
+                if(inc_usage){ oai_usage_chunk(&eh.chunk,eh.id,eh.created,mn,plen,prod);
+                               http_sse_json(fd,eh.chunk.s); }
+                http_write_all(fd,"data: [DONE]\n\n",14);
+            }
+        } else if(!stream){
+            size_t okn=u8_complete(eh.text.s?eh.text.s:"",eh.text.n);
+            oai_completion(&eh.chunk,eh.id,eh.created,mn,eh.text.s?eh.text.s:"",okn,finish,plen,prod);
+            http_send_json(fd,200,eh.chunk.s);
+        }
+        double tdt=now_s()-tt0; if(tdt<1e-6) tdt=1e-6;
+        double dh=(double)(m->hits-h0), dm=(double)(m->miss-ms0);
+        fprintf(stderr,"[http] #%ld fine: %d tok in %.1fs (%.2f tok/s) hit %.0f%% RSS %.2f GB%s\n",
+                reqno,prod,tdt,prod/tdt,(dh+dm)>0?100.0*dh/(dh+dm):0.0,rss_gb(),eh.dead?" (client sparito)":"");
+        hb_free(&eh.text); hb_free(&eh.chunk); hb_free(&want); json_free(req);
+        usage_save(m);                    /* la cache che impara, come in serve */
+        }
+    next:
+        free(rq.body); close(fd);
+    }
+}
+
 static int *read_arr(jval*o,const char*k,int*n){ jval*a=json_get(o,k); int*r=malloc(a->len*sizeof(int));
     for(int i=0;i<a->len;i++) r[i]=(int)a->kids[i]->num; *n=a->len; return r; }
 
@@ -1761,6 +1947,9 @@ int main(int argc, char **argv){
 
     /* modo serve persistente per la CLI 'coli': SERVE=1 */
     if(getenv("SERVE")){ run_serve(&m, snap); if(stats) stats_dump(&m,stats); return 0; }
+
+    /* modo API HTTP OpenAI-compatibile: SERVE_HTTP=<porta> */
+    if(getenv("SERVE_HTTP")){ run_http(&m, snap, atoi(getenv("SERVE_HTTP"))); if(stats) stats_dump(&m,stats); return 0; }
 
     /* modo testo reale: PROMPT="..." [NGEN=n] -> tokenizza, genera, detokenizza */
     if(getenv("PROMPT")){

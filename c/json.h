@@ -28,15 +28,6 @@ typedef struct {
     size_t      acap, aoff;
 } jparser;
 
-static char *j_dup(jparser *p, const char *b, int n) {
-    /* ogni stringa ha la sua allocazione: un'arena con realloc sposterebbe il
-     * buffer invalidando i puntatori gia' emessi (use-after-free). */
-    (void)p;
-    char *d = (char *)malloc(n + 1);
-    memcpy(d, b, n); d[n] = 0;
-    return d;
-}
-
 static void j_ws(jparser *p) { while (*p->s && isspace((unsigned char)*p->s)) p->s++; }
 
 static jval *j_new(jtype t) {
@@ -49,10 +40,11 @@ static jval *j_parse_val(jparser *p);
 static char *j_parse_str_raw(jparser *p) {
     /* assume *p->s == '"' */
     p->s++;
-    const char *start = p->s;
-    /* trova la fine gestendo gli escape, poi copia decodificando i casi base */
-    char tmp[1 << 16]; int n = 0;
-    #define J_PUT(ch) do{ if (n < (int)sizeof(tmp)-1) tmp[n++] = (char)(ch); }while(0)
+    /* trova la fine gestendo gli escape, copia decodificando i casi base.
+     * Buffer che CRESCE: ogni stringa ha la sua allocazione (un'arena con
+     * realloc sposterebbe il buffer invalidando i puntatori gia' emessi). */
+    size_t cap = 64, n = 0; char *tmp = (char *)malloc(cap);
+    #define J_PUT(ch) do{ if (n+2 > cap){ cap *= 2; tmp = (char *)realloc(tmp, cap); } tmp[n++] = (char)(ch); }while(0)
     while (*p->s && *p->s != '"') {
         char c = *p->s++;
         if (c == '\\' && *p->s) {
@@ -82,8 +74,8 @@ static char *j_parse_str_raw(jparser *p) {
     }
     #undef J_PUT
     if (*p->s == '"') p->s++;
-    (void)start;
-    return j_dup(p, tmp, n);
+    tmp[n] = 0;
+    return tmp;
 }
 
 static jval *j_parse_val(jparser *p) {
@@ -144,6 +136,15 @@ static jval *json_get(jval *o, const char *key) {
     if (!o || o->t != J_OBJ) return NULL;
     for (int i = 0; i < o->len; i++) if (strcmp(o->keys[i], key) == 0) return o->kids[i];
     return NULL;
+}
+
+/* libera l'albero (serve a chi parsa piu' volte, es. una richiesta HTTP alla volta) */
+static void json_free(jval *v) {
+    if (!v) return;
+    if (v->t == J_OBJ) { for (int i = 0; i < v->len; i++){ free(v->keys[i]); json_free(v->kids[i]); } free(v->keys); free(v->kids); }
+    else if (v->t == J_ARR) { for (int i = 0; i < v->len; i++) json_free(v->kids[i]); free(v->kids); }
+    else if (v->t == J_STR) free(v->str);
+    free(v);
 }
 
 #endif

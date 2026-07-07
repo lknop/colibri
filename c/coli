@@ -5,6 +5,7 @@ CLI per far girare GLM-5.2 (744B) in locale, su CPU, in ~15-26 GB di RAM.
 
   coli chat                 chat interattiva (carica il modello UNA volta)
   coli run "prompt"         generazione singola
+  coli serve [--port 8080]  API HTTP OpenAI-compatibile (127.0.0.1, un client alla volta)
   coli info                 stato: modello, RAM, disco, config
   coli bench [task...]      benchmark di qualità (MMLU/HellaSwag/...)
   coli convert              converte GLM-5.2-FP8 -> int4 (streaming)
@@ -271,6 +272,16 @@ def cmd_run(a):
     e=env_for(a); e["PROMPT"]=f"[gMASK]<sop><|user|>{prompt}<|assistant|><think></think>"
     sys.exit(subprocess.call([GLM, str(a.cap)], env=e))
 
+def cmd_serve(a):
+    need_model(a.model)
+    banner(f"serve · http://127.0.0.1:{a.port}/v1 · {os.path.basename(a.model)}")
+    print(f"  {C.dim}API OpenAI-compatibile: POST /v1/chat/completions (stream e non) · GET /v1/models{C.r}")
+    print(f"  {C.dim}una richiesta alla volta (il motore decodifica una sequenza) · ctrl-c per uscire{C.r}")
+    print(f"  {C.dim}prova: curl http://127.0.0.1:{a.port}/v1/chat/completions -d "
+          f"'{{\"messages\":[{{\"role\":\"user\",\"content\":\"ciao\"}}],\"stream\":true}}'{C.r}\n")
+    e=env_for(a); e["SERVE_HTTP"]=str(a.port)
+    sys.exit(subprocess.call([GLM,str(a.cap)], env=e))
+
 def cmd_chat(a):
     need_model(a.model)
     banner(f"chat · {os.path.basename(a.model)} · ram {a.ram or '-'}GB · topp {a.topp or 'off'}")
@@ -424,14 +435,15 @@ def main():
     sub.add_parser("build", parents=[common]); sub.add_parser("info", parents=[common])
     pr=sub.add_parser("run", parents=[common]);  pr.add_argument("prompt", nargs="*")
     sub.add_parser("chat", parents=[common])
+    ps=sub.add_parser("serve", parents=[common]); ps.add_argument("--port", type=int, default=8080)
     pb=sub.add_parser("bench", parents=[common]); pb.add_argument("tasks", nargs="*")
     pb.add_argument("--limit",type=int,default=40); pb.add_argument("--data",default=os.path.join(HERE,"bench"))
     pc=sub.add_parser("convert", parents=[common]); pc.add_argument("--repo",default="zai-org/GLM-5.2-FP8")
     pc.add_argument("--ebits",type=int,default=4); pc.add_argument("--io-bits",type=int,default=8); pc.add_argument("--xbits",type=int,default=0)
     pc.add_argument("--no-mtp",action="store_true",help="salta la testa MTP (niente draft speculativi)")
     a=ap.parse_args()
-    {"build":cmd_build,"info":cmd_info,"run":cmd_run,"chat":cmd_chat,"bench":cmd_bench,
-     "convert":cmd_convert}.get(a.cmd, lambda _:(banner(),print(__doc__)))(a)
+    {"build":cmd_build,"info":cmd_info,"run":cmd_run,"chat":cmd_chat,"serve":cmd_serve,
+     "bench":cmd_bench,"convert":cmd_convert}.get(a.cmd, lambda _:(banner(),print(__doc__)))(a)
 
 if __name__=="__main__":
     signal.signal(signal.SIGINT, signal.default_int_handler)

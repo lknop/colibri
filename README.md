@@ -35,6 +35,7 @@ The engine is a single C file (`c/glm.c`, ~1,300 lines) plus small headers. No B
 - **DSA sparse attention: in progress** — the lightning-indexer weights (a ~108 GB extraction from the FP8 repo, `--indexer` converter mode) are downloading; the indexer forward lands next. Until then attention is dense and exact for contexts ≤ 2048 tokens.
 - **Batch-union MoE**: in prefill (and MTP verification), each unique expert of the batch is read once and applied to every position that routes to it.
 - **Byte-level BPE tokenizer in C** (GPT-2-style with Unicode-property regex, 320k merges).
+- **OpenAI-compatible HTTP API** (`coli serve`) — `POST /v1/chat/completions` (streaming SSE and non-streaming, per-request `temperature`/`top_p`/`max_tokens`) + `GET /v1/models`, zero dependencies (hand-rolled blocking HTTP/1.1 in `c/http.h`, bound to 127.0.0.1). The persistent KV-cache is reused across requests via **text-prefix matching**: OpenAI clients resend the whole conversation each turn, so when the new request extends the previous one only the delta is prefilled — a prefix hit costs a few dozen tokens of prefill instead of re-reading the streamed experts for the entire history. One request at a time, by design: the engine decodes one sequence.
 - **RAM safety**: the expert cache is auto-sized from `MemAvailable` at startup — an honest peak projection (working set, KV, MTP row, reconstruction buffers) so the kernel OOM-killer never fires.
 - **Offline FP8→int4 converter** (`c/convert_fp8_to_int4.py`): downloads one shard at a time (~5 GB), dequants (128×128 block scales), requantizes to the engine's container, deletes the shard — the 756 GB FP8 checkpoint never needs to exist on disk at once. Resumable.
 
@@ -69,6 +70,11 @@ cd c
 
 # chat — RAM budget, expert cache and MTP are all detected automatically:
 COLI_MODEL=/nvme/glm52_i4 ./coli chat
+
+# or serve an OpenAI-compatible API on localhost (any OpenAI SDK / Open WebUI / aider):
+COLI_MODEL=/nvme/glm52_i4 ./coli serve --port 8080
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -d '{"messages":[{"role":"user","content":"ciao"}],"stream":true}'
 ```
 
 The engine at runtime is pure C — python is only used by the one-time converter.
@@ -140,10 +146,11 @@ Every contribution, from a datapoint to a disk, moves the ceiling.
 ## Repo layout
 
 ```
-c/glm.c          the engine (GLM-5.2 forward, streaming MoE, MTP, serve mode)
+c/glm.c          the engine (GLM-5.2 forward, streaming MoE, MTP, serve + HTTP API modes)
 c/st.h           safetensors reader: pread + fadvise, no mmap (RSS stays flat)
 c/tok.h          byte-level BPE tokenizer in C
-c/coli           CLI: chat / run / bench / convert / info
+c/http.h         minimal blocking HTTP/1.1 server + OpenAI-protocol helpers
+c/coli           CLI: chat / run / serve / bench / convert / info
 c/iobench.c      parallel disk microbenchmark (measures what the engine feels)
 c/convert_fp8_to_int4.py   disk-safe FP8 → int4 converter
 c/make_glm_oracle.py       tiny-random oracle generator for validation
